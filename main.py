@@ -1,96 +1,93 @@
 
-from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import joblib
 import pandas as pd
-from fastapi import UploadFile, File, HTTPException
-from fastapi import FastAPI
-from pydantic import BaseModel
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 from Bakend.gemini import ask_gemini
-
-
 
 # Project directory
 BASE_DIR = Path(__file__).resolve().parent
 
-# Load saved ML files
-model = joblib.load(
-    BASE_DIR / "models" / "customers_behavior.pkl"
-)
+FEATURE_COLUMNS = [
+    "Fresh",
+    "Milk",
+    "Grocery",
+    "Frozen",
+    "Detergents_Paper",
+    "Delicassen",
+]
 
-transformer = joblib.load(
-    BASE_DIR / "models" / "customer_transformer.pkl"
-)
+# Load saved ML files
+model = joblib.load(BASE_DIR / "models" / "customers_behavior.pkl")
+transformer = joblib.load(BASE_DIR / "models" / "customer_transformer.pkl")
 
 # Create FastAPI app
-app = FastAPI(
-    title="Smart Customer Intelligence System"
-)
+app = FastAPI(title="Smart Customer Intelligence System")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5500"],
+    allow_origins=[
+        "http://127.0.0.1:5500",
+        "http://localhost:5500",
+    ],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
+def _format_channel(channel: int) -> str:
+    return "Hotel / Restaurant / Cafe" if channel == 1 else "Retail Customer"
+
+
 # Customer input
 class CustomerData(BaseModel):
-    Fresh: float
-    Milk: float
-    Grocery: float
-    Frozen: float
-    Detergents_Paper: float
-    Delicassen: float
+    Fresh: float = Field(..., ge=0)
+    Milk: float = Field(..., ge=0)
+    Grocery: float = Field(..., ge=0)
+    Frozen: float = Field(..., ge=0)
+    Detergents_Paper: float = Field(..., ge=0)
+    Delicassen: float = Field(..., ge=0)
 
 
 # Gemini request input
 class InsightRequest(BaseModel):
-    question: str
+    question: str = Field(..., min_length=1, max_length=1000)
     customer: CustomerData
 
 
 # Home API
 @app.get("/")
 def home():
-    return {
-        "message": "Smart Customer Intelligence System Running"
-    }
+    return {"message": "Smart Customer Intelligence System Running"}
 
 
 # Prediction API
 @app.post("/predict")
 def predict_customer(data: CustomerData):
-
-    features = [[
-        data.Fresh,
-        data.Milk,
-        data.Grocery,
-        data.Frozen,
-        data.Detergents_Paper,
-        data.Delicassen
-    ]]
-
+    features = pd.DataFrame(
+        [[getattr(data, col) for col in FEATURE_COLUMNS]],
+        columns=FEATURE_COLUMNS,
+    )
     transformed_data = transformer.transform(features)
-
     prediction = model.predict(transformed_data)
-
     channel = int(prediction[0])
 
     return {
         "predicted_channel": channel,
-        "customer_category": (
-            "Hotel / Restaurant / Cafe"
-            if channel == 1
-            else "Retail Customer"
-        )
+        "customer_category": _format_channel(channel),
     }
 
 
 # Gemini Insights API
 @app.post("/insights")
 def customer_insights(data: InsightRequest):
+    question = data.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question must not be empty.")
 
     prompt = f"""
     You are a customer data analyst.
@@ -103,69 +100,64 @@ def customer_insights(data: InsightRequest):
     Detergents_Paper: {data.customer.Detergents_Paper}
     Delicassen: {data.customer.Delicassen}
 
-    Question: {data.question}
+    Question: {question}
 
     Explain spending patterns and give useful business insights.
     Use simple English.
     Do not make unsupported assumptions.
     """
 
-    answer = ask_gemini(prompt)
+    try:
+        answer = ask_gemini(prompt)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to generate AI insights. Please try again later.",
+        ) from exc
 
     return {
-        "question": data.question,
-        "gemini_insights": answer
+        "question": question,
+        "gemini_insights": answer,
     }
+
+
 @app.post("/upload-csv")
 async def upload_csv(file: UploadFile = File(...)):
-
-    if not file.filename.endswith(".csv"):
-        raise HTTPException(
-            status_code=400,
-            detail="Please upload a CSV file"
-        )
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Please upload a CSV file.")
 
     try:
         df = pd.read_csv(file.file)
+    except pd.errors.EmptyDataError as exc:
+        raise HTTPException(status_code=400, detail="Uploaded CSV file is empty.") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Unable to parse CSV file.") from exc
+    finally:
+        await file.close()
 
-        required_columns = [
-            "Fresh",
-            "Milk",
-            "Grocery",
-            "Frozen",
-            "Detergents_Paper",
-            "Delicassen"
-        ]
+    missing = [col for col in FEATURE_COLUMNS if col not in df.columns]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Missing columns: {missing}")
 
-        missing = [
-            col for col in required_columns
-            if col not in df.columns
-        ]
+    if df.empty:
+        raise HTTPException(status_code=400, detail="Uploaded CSV file has no rows.")
 
-        if missing:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Missing columns: {missing}"
-            )
+    features = df[FEATURE_COLUMNS].apply(pd.to_numeric, errors="coerce")
+    if features.isna().any().any():
+        raise HTTPException(
+            status_code=400,
+            detail="CSV feature columns must contain valid numeric values without missing entries.",
+        )
 
-        features = df[required_columns]
+    transformed = transformer.transform(features)
+    predictions = model.predict(transformed)
 
-        transformed = transformer.transform(features)
-        predictions = model.predict(transformed)
+    df["Predicted_Channel"] = predictions.astype(int)
+    df["Customer_Category"] = [_format_channel(int(p)) for p in predictions]
 
-        df["Predicted_Channel"] = predictions.astype(int)
-        df["Customer_Category"] = [
-            "Hotel / Restaurant / Cafe" if p == 1
-            else "Retail Customer"
-            for p in predictions
-        ]
-
-        return {
-            "total_customers": len(df),
-            "predictions": df.to_dict(orient="records")
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    return {
+        "total_customers": len(df),
+        "predictions": df.to_dict(orient="records"),
+    }

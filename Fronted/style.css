@@ -87,7 +87,8 @@ button:hover {
 }
 
 #predictionResult,
-#insightResult {
+#insightResult,
+#csvResult {
     background: #0f172a;
     border: 1px solid #334155;
     border-radius: 8px;
@@ -96,6 +97,8 @@ button:hover {
     color: #cbd5e1;
     margin-top: 12px;
     white-space: pre-wrap;
+    max-height: 350px;
+    overflow-y: auto;
 }
 
 #question {
